@@ -1,0 +1,99 @@
+# yamllint disable rule:line-length
+---
+name: lint-and-test
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read      # This is required for actions/checkout
+  id-token: write     # This is required for OIDC authentication with AWS
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      #----------------------------------------------
+      #       check-out repo and set-up python
+      #----------------------------------------------
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up python
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      #----------------------------------------------
+      #  -----  install & configure poetry  -----
+      #----------------------------------------------
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: 1.7.1
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      #----------------------------------------------
+      #       load cached venv if cache exists
+      #----------------------------------------------
+      - name: Load cached venv
+        id: cached-poetry-dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/poetry.lock') }}
+
+      #----------------------------------------------
+      #       Retrieve temporary AWS credentials
+      #----------------------------------------------
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        timeout-minutes: 2
+        with:
+          role-to-assume: arn:aws:iam::166659698090:role/githubactions
+          role-session-name: ghasession
+          aws-region: us-east-1
+
+      #----------------------------------------------
+      # install dependencies
+      #----------------------------------------------
+      - name: Install Graphviz and development headers
+        run: sudo apt-get update && sudo apt-get install -y graphviz libgraphviz-dev
+      - name: Install python dependencies
+        if: steps.cached-poetry-dependencies.outputs.cache-hit != 'true'
+        run: poetry install --no-interaction --with test
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+      - name: Install Terragrunt
+        uses: autero1/action-terragrunt@v3
+        with:
+          terragrunt-version: latest
+      - name: Mock ssh file
+        run :
+          touch id_rsa.pub
+          chmod 777 id_rsa.pub
+           
+        
+      #----------------------------------------------
+      # Run static linters
+      #----------------------------------------------
+      - name: Check black formatting
+        run: |
+          poetry run  black --check -v modules
+          
+      #----------------------------------------------
+      # add terravision to PATH
+      #----------------------------------------------
+      - name: Run tests after adding terravision to path
+        run: |
+          export PATH=$PATH:$(pwd)
+          rm -rf ~/.terravision
+          poetry run terravision --version
+          poetry run pytest tests -v

@@ -1,0 +1,1920 @@
+"""Helper functions module for TerraVision.
+
+This module provides utility functions for string manipulation, resource name
+processing, variable replacement, graph operations, and Terraform-specific
+data extraction and transformation.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from contextlib import suppress
+from pathlib import Path
+from sys import exit
+from typing import Dict, List, Any, Tuple, Optional, Union
+
+import click
+
+import modules.config_loader as config_loader
+import modules.helpers as helpers
+from modules.provider_detector import PROVIDER_PREFIXES
+from modules.config_loader import load_config
+from modules.provider_detector import get_provider_for_resource
+
+
+# When True, pretty_name() returns the raw Terraform resource name unchanged.
+# Set by the CLI --use-tf-names flag.
+USE_TF_NAMES: bool = False
+
+# When True, pretty_name() prefers the resource's `name` metadata attribute
+# (the actual deployed name) over the generated label. Falls back to the
+# default pretty_name if `name` is missing or computed ("known after apply").
+# Set by the CLI --use-resource-names flag.
+USE_RESOURCE_NAMES: bool = False
+_RESOURCE_ORIGINAL_META: Optional[Dict[str, Any]] = None
+
+
+def output_file_matches_module(
+    filepath: str, module_name: str, tfdata: Dict[str, Any]
+) -> bool:
+    """Check whether an all_output file path belongs to a given module.
+
+    Supports two conventions:
+    1. Remote modules: path contains ';module_name;' (e.g. cache/repo;keyvault;/outputs.tf)
+    2. Local modules:  module_source_dict maps module_name to a directory that is a
+       prefix of the file path (e.g. /home/user/infra/modules/keyvault -> outputs.tf)
+    """
+    # Remote-module convention
+    if f";{module_name};" in filepath:
+        return True
+    # Local-module convention via module_source_dict
+    source_dict = tfdata.get("module_source_dict", {})
+    if module_name in source_dict:
+        source_path = source_dict[module_name]
+        # Normalise to avoid trailing-slash mismatches
+        if filepath.startswith(os.path.normpath(source_path) + os.sep):
+            return True
+    return False
+
+
+def _get_provider_config_constants(tfdata: Dict[str, Any]) -> Dict[str, Any]:
+    """Load provider-specific configuration constants from tfdata.
+
+    Args:
+        tfdata: Terraform data dictionary with provider_detection
+
+    Returns:
+        Dictionary with provider-specific constants
+    """
+    from modules.provider_detector import get_primary_provider_or_default
+
+    provider = get_primary_provider_or_default(tfdata)
+    config = config_loader.load_config(provider)
+    provider_upper = provider.upper()
+
+    return {
+        "REVERSE_ARROW_LIST": getattr(
+            config, f"{provider_upper}_REVERSE_ARROW_LIST", []
+        ),
+        "IMPLIED_CONNECTIONS": getattr(
+            config, f"{provider_upper}_IMPLIED_CONNECTIONS", {}
+        ),
+        "GROUP_NODES": getattr(config, f"{provider_upper}_GROUP_NODES", []),
+        "CONSOLIDATED_NODES": getattr(
+            config, f"{provider_upper}_CONSOLIDATED_NODES", []
+        ),
+        "NODE_VARIANTS": getattr(config, f"{provider_upper}_NODE_VARIANTS", {}),
+        "SPECIAL_RESOURCES": getattr(config, f"{provider_upper}_SPECIAL_RESOURCES", {}),
+        "ACRONYMS_LIST": getattr(config, f"{provider_upper}_ACRONYMS_LIST", []),
+        "NAME_REPLACEMENTS": getattr(config, f"{provider_upper}_NAME_REPLACEMENTS", {}),
+    }
+
+
+# List of dictionary sections to output in log
+output_sections = ["locals", "module", "resource", "data", "output"]
+
+
+def extract_json_from_string(text: str) -> dict:
+    """Extract JSON object from text, handling code blocks and raw JSON."""
+    # Try code block with json marker
+    match = re.search(r"```json\s*(\{.*\})\s*```", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    # Try code block without marker
+    match = re.search(r"```\s*(\{.*\})\s*```", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    # Try finding raw JSON object
+    match = re.search(r"(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    return {}
+
+
+def check_for_domain(string: str) -> bool:
+    """Check if string contains a domain extension.
+
+    Args:
+        string: String to check for domain extensions
+
+    Returns:
+        True if domain extension found
+    """
+    exts = [".com", ".net", ".org", ".io", ".biz"]
+    for dot in exts:
+        if dot in string and not string.startswith("."):
+            return True
+    return False
+
+
+class TerravisionError(Exception):
+    """Raised on user-facing pipeline failures.
+
+    Carries optional partial tfdata so a debug dump can be written from the
+    failure point. Use this instead of bare `exit()` so callers can present
+    a clean error and (when --debug) export whatever state was built.
+    """
+
+    def __init__(self, message: str, tfdata: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.tfdata = tfdata
+
+
+def export_tfdata(tfdata: Dict[str, Any]) -> None:
+    """Export Terraform data dictionary to tfdata.json for debugging.
+
+    Tolerant of partial state: missing keys and non-serializable values are
+    skipped so early-failure dumps still produce a usable file.
+    """
+    if "tempdir" in tfdata and tfdata["tempdir"] is not None:
+        tfdata["tempdir"] = str(tfdata["tempdir"])
+    out_path = (Path.cwd() / "tfdata.json").resolve()
+    with open(out_path, "w") as file:
+        json.dump(tfdata, file, indent=4, default=str)
+    click.echo(
+        click.style(
+            f"\nINFO: Debug flag used. Current state has been written to {out_path}\n",
+            fg="yellow",
+            bold=True,
+        )
+    )
+
+
+def find_bidirectional_links(tfdata: dict):
+    """Detect 2-node bidirectional links (A->B and B->A) and store them.
+
+    Instead of removing circular references, marks them so drawing.py can
+    render them as two-way arrows in Graphviz.
+
+    Args:
+        tfdata: Dictionary containing 'graphdict' with node relationships
+
+    Returns:
+        dict: Updated tfdata with 'bidirectional_edges' set of frozenset pairs
+    """
+    graphdict = tfdata.get("graphdict", {})
+    bidirectional = set()
+
+    for node_a in graphdict:
+        for node_b in graphdict[node_a]:
+            if node_b in graphdict and node_a in graphdict[node_b]:
+                bidirectional.add(frozenset((node_a, node_b)))
+
+        for pair in bidirectional:
+            nodes = list(pair)
+            # print(f"  {nodes[0]} <-> {nodes[1]}")
+
+    tfdata["bidirectional_edges"] = bidirectional
+    return tfdata
+
+
+# def remove_recursive_links(tfdata: dict):
+#     """Remove 2-node circular references from the graph.
+
+#     Detects and removes bidirectional links between two nodes (A->B and B->A)
+#     to prevent rendering issues. Longer cycles (A->B->C->A) are preserved.
+
+#     For consolidated nodes (API Gateway, CloudWatch, etc. that are merged from
+#     multiple sub-resources), prefers to keep their OUTGOING connections by
+#     removing the incoming connection from the other node instead.
+
+#     Args:
+#         tfdata: Dictionary containing 'graphdict' with node relationships
+
+#     Returns:
+#         dict: Updated tfdata with circular references removed from graphdict
+#     """
+#     graphdict = tfdata.get("graphdict")
+#     circular = find_circular_refs(graphdict)
+
+#     # Load consolidated node names from config
+#     config_constants = _get_provider_config_constants(tfdata)
+#     consolidated_nodes = config_constants.get("CONSOLIDATED_NODES", [])
+
+#     # Build set of consolidated node resource names (the merged names like "aws_api_gateway_integration.gateway")
+#     consolidated_names = set()
+#     for consolidated in consolidated_nodes:
+#         for prefix, config in consolidated.items():
+#             consolidated_names.add(config.get("resource_name", ""))
+
+#     def is_consolidated_node(node: str) -> bool:
+#         """Check if node is a consolidated node (the merged target, not a source)."""
+#         return node in consolidated_names
+
+#     if circular:
+#         click.echo(
+#             click.style(
+#                 f"\nINFO: Found {len(circular)} 2-node circular references in the graph. These will be removed to prevent rendering issues.\n",
+#                 fg="yellow",
+#                 bold=True,
+#             )
+#         )
+#         # Remove one direction of each bidirectional link
+#         for i, cycle in enumerate(circular, 1):
+#             print(f"  {i}. {' -> '.join(cycle)}")
+#             node_b = cycle[-1]
+#             node_a = cycle[-2]
+
+#             # For consolidated nodes, keep their outgoing connections
+#             # (remove incoming connection from other node instead)
+#             node_a_consolidated = is_consolidated_node(node_a)
+#             node_b_consolidated = is_consolidated_node(node_b)
+
+#             if node_a_consolidated and not node_b_consolidated:
+#                 # node_a is consolidated, keep its outgoing, remove node_b's connection to it
+#                 if node_a in graphdict.get(node_b, []):
+#                     graphdict[node_b].remove(node_a)
+#                     click.echo(
+#                         click.style(
+#                             f"  Removed link from {node_b} to {node_a} (keeping consolidated node outgoing)",
+#                             fg="white",
+#                         )
+#                     )
+#             elif node_b_consolidated and not node_a_consolidated:
+#                 # node_b is consolidated, keep its outgoing, remove node_a's connection to it
+#                 if node_b in graphdict.get(node_a, []):
+#                     graphdict[node_a].remove(node_b)
+#                     click.echo(
+#                         click.style(
+#                             f"  Removed link from {node_a} to {node_b} (keeping consolidated node outgoing)",
+#                             fg="white",
+#                         )
+#                     )
+#             else:
+#                 # Neither or both consolidated - default behavior
+#                 if node_b in graphdict.get(node_a, []):
+#                     graphdict[node_a].remove(node_b)
+#                     click.echo(
+#                         click.style(
+#                             f"  Removed link from {node_a} to {node_b}",
+#                             fg="white",
+#                         )
+#                     )
+#     return tfdata
+
+
+def find_circular_refs(graph):
+    """Find 2-node circular references (A->B->A) in the dependency graph.
+
+    Only detects direct bidirectional links between two nodes. Longer cycles
+    like A->B->C->A are not detected or reported.
+
+    Args:
+        graph: Dictionary where keys are nodes and values are lists of connected nodes
+
+    Returns:
+        list: List of cycles, each represented as [node_a, node_b, node_a]
+    """
+    circular_refs = []
+    seen = set()
+
+    # Check each node and its connections
+    for node_a in graph:
+        if node_a not in graph:
+            continue
+        for node_b in graph[node_a]:
+            # Check if node_b also connects back to node_a
+            if node_b in graph and node_a in graph[node_b]:
+                # Use sorted tuple to avoid duplicate detection (A->B and B->A are the same cycle)
+                cycle_key = tuple(sorted([node_a, node_b]))
+                if cycle_key not in seen:
+                    seen.add(cycle_key)
+                    circular_refs.append([node_a, node_b, node_a])
+
+    return circular_refs
+
+
+def process_graphdict(relations_graphdict: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove module prefixes from graph dictionary keys and values.
+
+    Args:
+        relations_graphdict: Graph dictionary with module-prefixed names
+
+    Returns:
+        Processed dictionary with module prefixes removed
+    """
+    processed_dict = {}
+    for key, value in relations_graphdict.items():
+        processed_dict[get_no_module_name(key)] = relations_graphdict[key]
+        processed_value = []
+        for item in value:
+            processed_value.append(get_no_module_name(item))
+        processed_dict[get_no_module_name(key)] = processed_value
+    return processed_dict
+
+
+def get_no_module_name(node: str) -> Optional[str]:
+    """Remove module prefix from resource name.
+
+    Args:
+        node: Resource name potentially with module prefix
+
+    Returns:
+        Resource name without module prefix
+    """
+    if not node:
+        return
+    if "module." in node:
+        no_module_name = node.split(".")[-2] + "." + node.split(".")[-1]
+    else:
+        no_module_name = node
+    return no_module_name
+
+
+_CIDR_ATTRIBUTES = {
+    "aws_vpc": "cidr_block",
+    "aws_subnet": "cidr_block",
+    "azurerm_virtual_network": "address_space",
+    "azurerm_subnet": "address_prefixes",
+    "google_compute_subnetwork": "ip_cidr_range",
+}
+
+
+def get_cidr_label(resource: str, tfdata: Dict[str, Any]) -> str:
+    """Get CIDR range string for a resource if available."""
+    resource_type = get_no_module_name(resource).split(".")[0]
+    attr_name = _CIDR_ATTRIBUTES.get(resource_type)
+    if not attr_name:
+        return ""
+    # Use original_metadata (from plan) to get resolved values,
+    # as meta_data may contain raw HCL expressions after read_tfsource
+    meta = tfdata.get("original_metadata", tfdata.get("meta_data", {})).get(
+        resource, {}
+    )
+    if not isinstance(meta, dict):
+        return ""
+    value = meta.get(attr_name, "")
+    if isinstance(value, list):
+        value = ", ".join(str(v) for v in value if isinstance(v, str) and "/" in v)
+    if not isinstance(value, str) or "/" not in value:
+        return ""
+    # Append secondary CIDRs from vpc_ipv4_cidr_block_association children
+    if resource_type == "aws_vpc":
+        meta_source = tfdata.get("original_metadata", tfdata.get("meta_data", {}))
+        for child in tfdata.get("graphdict", {}).get(resource, []):
+            child_type = get_no_module_name(child).split(".")[0]
+            if child_type == "aws_vpc_ipv4_cidr_block_association":
+                child_meta = meta_source.get(child, {})
+                if isinstance(child_meta, dict):
+                    extra = child_meta.get("cidr_block", "")
+                    if isinstance(extra, str) and "/" in extra:
+                        value = f"{value}, {extra}"
+    return value
+
+
+def extract_subfolder_from_repo(source_url: str) -> Tuple[str, str]:
+    """Extract repo URL and subfolder from a string.
+
+    Handles URLs like 'https://github.com/user/repo.git//code/02-one-server'.
+
+    Args:
+        source_url: Git repository URL potentially with subfolder
+
+    Returns:
+        Tuple of (repo_url, subfolder) - subfolder is empty string if none exists
+    """
+    # Find the subfolder separator // after the protocol
+    if source_url.count("//") > 1:
+        # Split on the second occurrence of //
+        protocol_end = source_url.find("//") + 2
+        remaining = source_url[protocol_end:]
+        if "//" in remaining:
+            repo_part, subfolder = remaining.split("//", 1)
+            repo_url = source_url[:protocol_end] + repo_part
+            subfolder = subfolder.rstrip("/")
+            return repo_url, subfolder
+
+    # Handle URLs without // but ending in path without .git
+    if not source_url.endswith(".git") and "/" in source_url:
+        parts = source_url.rstrip("/").split("/")
+        if len(parts) > 3:  # protocol://domain/user/repo/subfolder
+            repo_url = "/".join(parts[:-1])
+            subfolder = parts[-1]
+            return repo_url, subfolder
+
+    return source_url, ""
+
+
+def get_no_module_no_number_name(node: str) -> Optional[str]:
+    """Remove module prefix and array indices from resource name.
+
+    Args:
+        node: Resource name with potential module prefix and indices
+
+    Returns:
+        Cleaned resource name
+    """
+    if not node:
+        return
+    if "module." in node:
+        no_module_name = node.split(".")[-2] + "." + node.split(".")[-1]
+    else:
+        no_module_name = node
+    no_module_name = no_module_name.split("[")[0]
+    return no_module_name
+
+
+def check_list_for_dash(connections: List[str]) -> bool:
+    """Check if all items in list contain numbered suffix (~).
+
+    Args:
+        connections: List of connection strings
+
+    Returns:
+        True if all items have ~ suffix
+    """
+    has_dash = True
+    for item in connections:
+        if not "~" in item:
+            has_dash = False
+    return has_dash
+
+
+def sort_graphdict(graphdict: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Sort graph dictionary keys and connection lists.
+
+    Args:
+        graphdict: Graph dictionary to sort
+
+    Returns:
+        Sorted graph dictionary
+    """
+    for key in graphdict:
+        graphdict[key].sort()
+    return dict(sorted(graphdict.items()))
+
+
+def url(string: str) -> str:
+    """Add https:// protocol if missing from URL.
+
+    Args:
+        string: URL string
+
+    Returns:
+        URL with protocol
+    """
+    if string.count("://") == 0:
+        return "https://" + string
+    return string
+
+
+def find_nth(string: str, substring: str, n: int) -> int:
+    """Find nth occurrence of substring in string.
+
+    Args:
+        string: String to search
+        substring: Substring to find
+        n: Occurrence number (1-indexed)
+
+    Returns:
+        Index of nth occurrence
+    """
+    if n == 1:
+        return string.find(substring)
+    else:
+        return string.find(substring, find_nth(string, substring, n - 1) + 1)
+
+
+def unique_services(nodelist: List[str]) -> List[str]:
+    """Extract unique service types from node list.
+
+    Args:
+        nodelist: List of resource names
+
+    Returns:
+        Sorted list of unique service types
+    """
+    service_list = []
+    for item in nodelist:
+        service = str(item.split(".")[0]).strip()
+        service_list.append(service)
+    return sorted(set(service_list))
+
+
+def remove_numbered_suffix(s: str) -> str:
+    """Remove numbered suffix (~N) or [N] from resource name.
+
+    Args:
+        s: Resource name potentially with suffix
+
+    Returns:
+        Resource name without suffix
+    """
+    s = s.split("~")[0] if "~" in s else s
+    return re.sub(r"\[\d+\]", "", s)
+
+
+def find_between(
+    text: str,
+    begin: str,
+    end: str,
+    alternative: str = "",
+    replace: bool = False,
+    occurrence: int = 1,
+) -> str:
+    """Extract text between two delimiters.
+
+    Args:
+        text: Source text
+        begin: Starting delimiter
+        end: Ending delimiter
+        alternative: Replacement text if replace=True
+        replace: Whether to replace found text
+        occurrence: Which occurrence to find
+
+    Returns:
+        Text between delimiters or modified text if replace=True
+    """
+    if not text:
+        return
+    # Handle Nested Functions with multiple brackets in parameters
+    if begin not in text and not replace:
+        return ""
+    elif begin not in text and replace:
+        return text
+    if end == ")":
+        begin_index = text.find(begin)
+        # begin_index = find_nth(text, begin, occurrence)
+        end_index = find_nth(text, ")", occurrence)
+        end_index = text.find(")", begin_index)
+        middle = text[begin_index + len(begin) : end_index]
+        num_brackets = middle.count("(")
+        if num_brackets >= 1:
+            end_index = find_nth(text, ")", num_brackets + 1)
+            middle = text[begin_index + len(begin) : end_index]
+        return middle
+    else:
+        middle = text.split(begin, 1)[1].split(end, 1)[0]
+    # If looking for a space but no space found, terminate with any non alphanumeric char except _
+    # so that variable names don't get broken up (useful for extracting variable names and locals)
+    if (end == " " or end == "") and not middle.endswith(" "):
+        for i in range(0, len(middle)):
+            char = middle[i]
+            if not char.isalpha() and char != "_" and char != "~":
+                end = char
+                middle = text.split(begin, 1)[1].split(end, 1)[0]
+                break
+    if replace:
+        return text.replace(begin + middle, alternative, 1)
+    else:
+        return middle
+
+
+def remove_duplicate_words(string: str) -> str:
+    """Remove duplicate words from string.
+
+    Args:
+        string: Input string
+
+    Returns:
+        String with unique words only
+    """
+    words = string.split()
+    unique_words = set(words)
+    unique_words_list = list(unique_words)
+    return " ".join(unique_words_list)
+
+
+def remove_brackets_and_numbers(input_string: str) -> str:
+    """Remove square brackets and their contents from string.
+
+    Args:
+        input_string: String with brackets
+
+    Returns:
+        String without brackets or their contents
+    """
+    output_string = ""
+    in_bracket = False
+    for char in input_string:
+        if char == "[":
+            in_bracket = True
+        elif char == "]":
+            in_bracket = False
+        elif not in_bracket and char not in ["[", "]"]:
+            output_string += char
+    return output_string
+
+
+def _wrap_tf_name(name: str, max_width: int = 28) -> str:
+    """Wrap a raw Terraform resource name across multiple lines on `.` boundaries.
+
+    TF names have no spaces, so the generic soft-break wrapper can't split them.
+    Pack dot-separated segments greedily into lines no wider than *max_width*.
+    """
+    if len(name) <= max_width:
+        return name
+    parts = name.split(".")
+    lines: List[str] = []
+    current = ""
+    for p in parts:
+        candidate = f"{current}.{p}" if current else p
+        if len(candidate) > max_width and current:
+            # Keep the dot at end of the wrapped line so the full name
+            # remains readable if newlines are ever collapsed to spaces
+            # (e.g. GCP HTML label rendering).
+            lines.append(current + ".")
+            current = p
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return "\n".join(lines)
+
+
+def _soft_break(s: str, soft_at: int = 21, max_len: int = 40) -> str:
+    """Insert a soft newline after the nearest word boundary past *soft_at*.
+
+    Does not cut a word. Falls back to a break before *soft_at*, and finally
+    to simple truncation if no whitespace exists.
+    """
+    if len(s) <= soft_at:
+        return s if len(s) <= max_len else s[:max_len]
+    # prefer first space after soft_at
+    after = s.find(" ", soft_at)
+    if after != -1 and after <= max_len:
+        br = after
+    else:
+        # fallback to last space before soft_at
+        before = s.rfind(" ", 0, soft_at)
+        if before != -1:
+            br = before
+        else:
+            return s[:max_len] if len(s) > max_len else s
+    return s[:br] + "\n" + s[br + 1 :][: max_len - (1 if br < max_len else 0)]
+
+
+def _innermost_module_name(name: str) -> str:
+    """Return the innermost ``module.<name>`` segment, or ``""``."""
+    if "module." not in name:
+        return ""
+    parts = name.split(".")
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == "module" and i + 1 < len(parts):
+            return parts[i + 1]
+    return ""
+
+
+def _normalize_resource_name(name: str) -> str:
+    """Strip internal prefixes, module paths, numbered suffixes, and indices."""
+    name = name.replace("tv_", "")
+    for prefix in PROVIDER_PREFIXES.keys():
+        name = name.replace(prefix, "")
+    name = get_no_module_no_number_name(name)
+    name = name.split("~", 1)[0]
+    name = name.replace("-", "_")
+    return name
+
+
+def _format_az_label(instance_raw: str, acronyms_list: list) -> str:
+    """Format an availability-zone instance name into a human-readable label.
+
+    Example: ``availability_zone_us_east_1a`` → ``Availability Zone US East 1a``
+    """
+    zone = instance_raw[len("availability_zone_") :]
+    parts = [p for p in zone.split("_") if p]
+    acronyms = {a.lower(): a for a in acronyms_list if a}
+    formatted_parts = []
+    for p in parts:
+        key = re.sub(r"[^\w]", "", p).lower()
+        if not key:
+            continue
+        if key in acronyms:
+            formatted_parts.append(acronyms[key].upper())
+            continue
+        if key.isalpha() and len(key) == 2:
+            formatted_parts.append(key.upper())
+            continue
+        mpart = re.match(r"^(\d+)([a-zA-Z])$", p)
+        if mpart:
+            formatted_parts.append(f"{mpart.group(1)}{mpart.group(2).lower()}")
+            continue
+        formatted_parts.append(p.title())
+    return f"Availability Zone {' '.join(formatted_parts)}"
+
+
+def _resolve_resource_label(
+    resource_type: str, instance_raw: str, name_replacements: dict
+) -> tuple:
+    """Derive the human-readable *left* (type) and *right* (instance) parts.
+
+    Returns ``(left_raw, instance_raw)`` where *left_raw* is the friendly
+    resource-type string and *instance_raw* may have been cleared to avoid
+    duplication.
+    """
+    left_raw = name_replacements.get(resource_type, "")
+    if left_raw:
+        if instance_raw and instance_raw.replace("_", "") == resource_type:
+            instance_raw = ""
+    else:
+        parts = resource_type.split("_")
+        servicename = parts[0] if parts else resource_type
+        servicename_repl = name_replacements.get(servicename, servicename)
+        type_suffix = " ".join(parts[1:]) if len(parts) > 1 else ""
+        left_raw = (
+            f"{servicename_repl} {type_suffix}".strip()
+            if type_suffix
+            else servicename_repl
+        )
+        if instance_raw and (
+            instance_raw.replace("_", "").lower() == servicename.lower()
+            or instance_raw.replace("_", "").lower()
+            == str(servicename_repl).replace(" ", "").lower()
+        ):
+            instance_raw = ""
+    return left_raw, instance_raw
+
+
+def _title_case_dedup(text: str, acronyms_list: list) -> str:
+    """Title-case *text* while preserving acronyms and removing duplicate words."""
+    acronyms = {a.lower(): a for a in acronyms_list if a}
+    processed_words = []
+    seen: set = set()
+    for w in text.split(" "):
+        key = re.sub(r"[^\w]", "", w).lower()
+        if not key:
+            continue
+        out = acronyms[key].upper() if key in acronyms else w.title()
+        if out.lower() not in seen:
+            seen.add(out.lower())
+            processed_words.append(out)
+    return " ".join(processed_words).strip()
+
+
+def pretty_name(name: str, show_title=True, is_group=False) -> str:
+    """
+    Generate clean, human-readable labels for Terraform resource names.
+
+    Examples:
+      - aws_cloudfront_distribution.this -> "Cloudfront Distribution"
+      - aws_lambda_function.cache_reader -> "Lambda Function - Cache Reader"
+      - aws_subnet.cache_a                -> "Subnet - Cache A"
+      - aws_efs_mount_target.this         -> "EFS Mount Target"
+      - aws_alb.elb~1                     -> "App Load Balancer - ELB"
+      - azurerm_virtual_machine.vm        -> "Virtual Machine - VM"
+      - google_compute_instance.web       -> "Compute Instance - Web"
+      - module.x.module.image_compression_lambda.aws_lambda_function.this
+            -> "Image Compression Lambda"
+
+    Args:
+        name: The Terraform resource name to format
+        show_title: Whether to include instance name after dash
+        is_group: If True, skip truncation (for group/cluster labels)
+
+    Trimming: max output length is 40 chars with a soft line-break
+    inserted after ~21 characters when the label is longer than that.
+    Group labels (is_group=True) are never truncated.
+    """
+    if not name:
+        return ""
+
+    if USE_TF_NAMES:
+        return _wrap_tf_name(name)
+
+    if USE_RESOURCE_NAMES and _RESOURCE_ORIGINAL_META is not None:
+        resource_name = _RESOURCE_ORIGINAL_META.get(name, {}).get("name")
+        if isinstance(resource_name, str) and resource_name:
+            return resource_name
+
+    skip_keywords = {"null_", "random", "time_sleep", "empty", "blank"}
+    if any(k in name for k in skip_keywords):
+        return " "
+
+    # Unknown provider → simple formatted name
+    provider = get_provider_for_resource(name)
+    if provider == "unknown":
+        simple_name = name.split(".")[-1] if "." in name else name
+        return simple_name.replace("_", " ").title()
+
+    # Load provider-specific config
+    provider = provider.upper()
+    config_constants = load_config(provider)
+    name_replacements = getattr(config_constants, f"{provider}_NAME_REPLACEMENTS")
+    acronyms_list = getattr(config_constants, f"{provider}_ACRONYMS_LIST")
+
+    # Capture innermost module name before it is stripped
+    innermost_module = _innermost_module_name(name)
+
+    # Normalize: strip prefixes, modules, suffixes, indices
+    name = _normalize_resource_name(name)
+
+    m = re.match(r"^([a-z0-9_]+)(?:\.([a-z0-9_]+))?$", name)
+    if not m:
+        return (name or "") if is_group else (name or "")[:40]
+
+    resource_type = m.group(1) or ""
+    instance_raw = (m.group(2) or "").strip()
+
+    # Replace placeholder instance names; prefer module name when available
+    # But only use module name if the resource type is generic enough that
+    # the module name adds meaningful context (e.g. module.image_compression_lambda.aws_lambda_function.this)
+    # Don't use it when the resource type itself is descriptive (e.g. aws_nat_gateway, aws_ecs_service)
+    placeholders = {"this", "resource"}
+    use_module_as_label = False
+    if instance_raw in placeholders:
+        if innermost_module and innermost_module not in placeholders:
+            # Only use module name for generic resource types where instance name
+            # is the only differentiator (e.g. aws_lambda_function.this in module.x)
+            generic_types = {
+                "lambda_function",
+                "instance",
+                "function",
+                "bucket",
+                "s3_bucket",
+                "table",
+                "queue",
+                "topic",
+                "stream",
+                "cluster",
+                "service",
+                "task_definition",
+                "subnet",
+                "route_table",
+                "route_table_association",
+                "repository",
+                "ecr_repository",
+                "db_instance",
+                "db_subnet_group",
+                "vpc",
+            }
+            if resource_type in generic_types:
+                use_module_as_label = True
+        instance_raw = ""
+
+    # Special-case: availability zone formatting
+    if resource_type == "az" and instance_raw.startswith("availability_zone_"):
+        az_label = _format_az_label(instance_raw, acronyms_list)
+        return az_label if is_group else _soft_break(az_label)
+
+    # Build left (type) and right (instance) label parts
+    left_raw, instance_raw = _resolve_resource_label(
+        resource_type, instance_raw, name_replacements
+    )
+
+    if use_module_as_label:
+        # Strip for_each / count index syntax: az1_subnets["pvt-1"] -> az1_subnets_pvt_1
+        cleaned_mod = re.sub(r'\["?([^"\]]*)"?\]', r"_\1", innermost_module)
+        cleaned_mod = re.sub(r"\[(\d+)\]", r"_\1", cleaned_mod)
+        # Expand common network-tier abbreviations for readability
+        tier_words = {
+            "pvt": "Private",
+            "pub": "Public",
+            "vpce": "VPC Endpoint",
+        }
+        tokens = [
+            tier_words.get(t.lower(), t) for t in re.split(r"[_\- ]+", cleaned_mod) if t
+        ]
+        left_part = " ".join(tokens).strip()
+        right_part = ""
+    else:
+        left_part = (left_raw or "").replace("_", " ").strip()
+        right_part = (instance_raw or "").replace("_", " ").strip()
+
+    if show_title and right_part:
+        combined = f"{left_part} - {right_part}"
+    else:
+        combined = left_part
+    combined = re.sub(r"\s+", " ", combined).strip()
+
+    final = _title_case_dedup(combined, acronyms_list)
+    if is_group and final.lower().startswith("group "):
+        final = final[6:].strip() + " Group"
+    return final if is_group else _soft_break(final)
+
+
+def replace_variables(
+    vartext: str,
+    filename: Union[str, List[str]],
+    all_variables: Dict[str, Any],
+    quotes: bool = False,
+) -> Optional[str]:
+    """Replace Terraform variable references with actual values.
+
+    Args:
+        vartext: Text containing variable references
+        filename: Source filename for error messages
+        all_variables: Dictionary of variable values
+        quotes: Whether to add quotes (unused)
+
+    Returns:
+        Text with variables replaced
+    """
+    # Replace Variables found within resource meta data
+    # Replace Variables found within resource meta data
+    if isinstance(filename, list):
+        filename = filename[0]
+    vartext = str(vartext).strip()
+    replaced_vartext = vartext
+    var_found_list = re.findall(r"var\.[A-Za-z0-9_-]+", vartext)
+    if var_found_list:
+        for varstring in var_found_list:
+            varname = varstring.replace("var.", "")
+            with suppress(Exception):
+                if str(all_variables[varname]) == "":
+                    replaced_vartext = replaced_vartext.replace(varstring, '""')
+                else:
+                    replacement_value = getvar(varname, all_variables)
+                    if replacement_value == "NOTFOUND":
+                        click.echo(
+                            click.style(
+                                f"\nERROR: No variable value supplied for var.{varname} in {os.path.basename(os.path.dirname(filename))}/{os.path.basename(filename)}",
+                                fg="red",
+                                bold=True,
+                            )
+                        )
+                        click.echo(
+                            "Consider passing a valid Terraform .tfvars variable file with the --varfile parameter or setting a TF_VAR env variable\n"
+                        )
+                        exit()
+                    replaced_vartext = replaced_vartext.replace(
+                        "${" + varstring + "}", str(replacement_value)
+                    )
+                    replaced_vartext = replaced_vartext.replace(
+                        varstring, str(replacement_value)
+                    )
+        return replaced_vartext
+
+
+def output_log(tfdata: Dict[str, Any]) -> None:
+    """Output parsed Terraform data to console.
+
+    Args:
+        tfdata: Terraform data dictionary
+    """
+    for section in output_sections:
+        click.echo(f"\n  {section.title()} list :")
+        if tfdata.get("all_" + section):
+            for file, valuelist in tfdata["all_" + section].items():
+                filepath = Path(file)
+                fname = filepath.parent.name + "/" + filepath.name
+                for item in valuelist:
+                    if isinstance(item, dict):
+                        for key in item:
+                            output_string = (
+                                f"    {fname}: {key}.{next(iter(item[key]))}"
+                            )
+                            output_string = output_string.replace(";", "|")
+                            click.echo(output_string)
+                    else:
+                        output_string = f"    {fname}: {item}"
+                        output_string = output_string.replace(";", "|")
+                        click.echo(output_string)
+    if tfdata.get("variable_map"):
+        click.echo("\n  Variable List:")
+        for module, variable in tfdata["variable_map"].items():
+            if module == "main":
+                variable["source"] = "main"
+            click.echo(f"\n    Module: {module}")
+            for key in variable:
+                if not key.startswith("source"):
+                    showval = str(variable[key])
+                    if len(showval) > 60:
+                        showval = showval[:60] + "..."
+                    click.echo(f"      var.{key} = {showval}")
+    return
+
+
+def getvar(variable_name, all_variables_dict):
+    """Retrieve a Terraform variable value from environment or variables dictionary.
+
+    Searches for variable values in the following order:
+    1. Environment variable with TF_VAR_ prefix
+    2. Exact match in all_variables_dict
+    3. Case-insensitive match in all_variables_dict
+
+    Args:
+        variable_name: Name of the variable to retrieve (without 'var.' prefix)
+        all_variables_dict: Dictionary containing all defined Terraform variables
+
+    Returns:
+        str: Variable value if found, "NOTFOUND" otherwise
+    """
+    # See if variable exists as an environment variable
+    env_var = os.getenv("TF_VAR_" + variable_name)
+    if env_var:
+        return env_var
+
+    # Check if it exists in all variables dict
+    if variable_name in all_variables_dict:
+        return all_variables_dict[variable_name]
+
+    # Check if same variable with different casing exists
+    for var in all_variables_dict:
+        if var.lower() == variable_name.lower():
+            return all_variables_dict[var]
+
+    return "NOTFOUND"
+
+
+def find_common_elements(dict_of_lists: dict, keyword: str) -> list:
+    """Find shared elements between dictionary lists where keys contain a keyword.
+
+    Identifies elements that appear in multiple lists, but only when both keys
+    contain the specified keyword. Useful for finding duplicate connections
+    between similar resources (e.g., security groups).
+
+    Args:
+        dict_of_lists: Dictionary where values are lists of elements
+        keyword: String that must be present in both keys to check for common elements
+
+    Returns:
+        list: List of tuples (key1, key2, common_element) for each shared element
+    """
+    results = []
+
+    # Compare each pair of keys in the dictionary
+    for key1, list1 in dict_of_lists.items():
+        for key2, list2 in dict_of_lists.items():
+            # Skip comparing a key with itself
+            if key1 != key2:
+                # Find elements that exist in both lists
+                for element in list1:
+                    if element in list2 and keyword in key1 and keyword in key2:
+                        results.append((key1, key2, element))
+
+    return results
+
+
+def find_shared_security_groups(graphdict: dict) -> list:
+    """Find all keys where the same security group appears in multiple connection lists"""
+    sg_to_keys = {}
+
+    # Build mapping of security groups to keys that reference them
+    for key, connections in graphdict.items():
+        for connection in connections:
+            if "aws_security_group" in connection:
+                if connection not in sg_to_keys:
+                    sg_to_keys[connection] = []
+                sg_to_keys[connection].append(key)
+
+    # Return keys where security groups are shared (appear in multiple lists)
+    return [key for sg, keys in sg_to_keys.items() if len(keys) > 1 for key in keys]
+
+
+def find_resource_references(
+    searchdict: Dict[str, List[str]], target_resource: str
+) -> Dict[str, List[str]]:
+    """Find all dictionary entries that reference a target resource.
+
+    Args:
+        searchdict: Dictionary to search
+        target_resource: Resource name to find
+
+    Returns:
+        Dictionary of entries containing the target resource
+    """
+    final_dict = dict()
+    for item in searchdict:
+        if target_resource in searchdict[item]:
+            final_dict[item] = searchdict[item]
+        for listitem in searchdict[item]:
+            if target_resource in listitem:
+                final_dict[item] = searchdict[item]
+    return final_dict
+
+
+def find_resource_containing(search_list: List[str], keyword: str) -> Union[str, bool]:
+    """Find first resource in list containing keyword.
+
+    Args:
+        search_list: List of resource names
+        keyword: Keyword to search for
+
+    Returns:
+        First matching resource name or False
+    """
+    for actual_name in search_list:
+        if keyword in actual_name:
+            found = actual_name
+            return found
+    return False
+
+
+def find_all_resources_containing(
+    search_list: List[str], keyword: str
+) -> Union[List[str], bool]:
+    """Find all resources in list containing keyword.
+
+    Args:
+        search_list: List of resource names
+        keyword: Keyword to search for
+
+    Returns:
+        List of matching resource names or False
+    """
+    foundlist = list()
+    for actual_name in search_list:
+        if keyword in actual_name:
+            foundlist.append(actual_name)
+    if foundlist:
+        return foundlist
+    else:
+        return False
+
+
+def append_dictlist(thelist: List[Any], new_item: Any) -> List[Any]:
+    """Append item to list and return new list.
+
+    Checks for duplicates before appending to prevent duplicate connections.
+
+    Args:
+        thelist: Original list
+        new_item: Item to append
+
+    Returns:
+        New list with item appended (no duplicates)
+    """
+    new_list = list(thelist)
+    if new_item not in new_list:
+        new_list.append(new_item)
+    return new_list
+
+
+def remove_recursive(graphdict: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Debug function to print recursive references.
+
+    Args:
+        graphdict: Graph dictionary
+
+    Returns:
+        Unchanged graph dictionary
+    """
+    for node, connections in graphdict.items():
+        if node in connections:
+            print(node)
+        for c in connections:
+            if graphdict.get(c):
+                if node in graphdict.get(c):
+                    print(node, c)
+    return graphdict
+
+
+def check_variant(
+    resource: str, metadata: Dict[str, Any], tfdata: Dict[str, Any]
+) -> Union[str, bool]:
+    """Check if resource has a variant suffix based on metadata.
+
+    Args:
+        resource: Resource name
+        metadata: Resource metadata
+        tfdata: Terraform data dictionary (required for provider-specific config)
+
+    Returns:
+        Variant name or False
+
+    Note:
+        This function now REQUIRES tfdata to load provider-specific NODE_VARIANTS.
+        It no longer uses module-level defaults.
+    """
+    # Load provider-specific constants
+    config_constants = _get_provider_config_constants(tfdata)
+    NODE_VARIANTS = config_constants["NODE_VARIANTS"]
+
+    for variant_service in NODE_VARIANTS:
+        if resource.startswith(variant_service):
+            for keyword in NODE_VARIANTS[variant_service]:
+                if (
+                    keyword in str(metadata)
+                    and NODE_VARIANTS[variant_service] != resource
+                ):
+                    return NODE_VARIANTS[variant_service][keyword]
+            return False
+    return False
+
+
+def find_replace(find: str, replace: str, string: str) -> str:
+    """Replace first occurrence of substring.
+
+    Args:
+        find: Substring to find
+        replace: Replacement string
+        string: Source string
+
+    Returns:
+        Modified string
+    """
+    original_string = string
+    string = string.replace(find, replace, 1)
+    return string
+
+
+def list_of_parent_nodes(
+    graphdict: Dict[str, List[str]], nodelist: List[str]
+) -> List[str]:
+    """Get list of parent nodes for given node list.
+
+    Args:
+        graphdict: Graph dictionary
+        nodelist: List of nodes to find parents for
+
+    Returns:
+        List of parent node names without numbered suffixes
+    """
+    parent_list = list()
+    for node in nodelist:
+        parent_nodes = list_of_parents(graphdict, node)
+        for p in parent_nodes:
+            if "~" not in p:
+                parent_list.append(p)
+    return parent_list
+
+
+def list_of_parents(
+    searchdict: Dict[str, Any], target: str, exactmatch=False
+) -> List[str]:
+    """Find all keys that reference the target in their values.
+
+    Args:
+        searchdict: Dictionary to search
+        target: Target value to find
+
+    Returns:
+        List of keys that reference the target
+    """
+    final_list = list()
+    for key, value in searchdict.items():
+        if isinstance(value, str):
+            if target in value:
+                final_list.append(key)
+        elif isinstance(value, dict):
+            for subkey in value.keys():
+                if target in str(value[subkey]) or target in subkey:
+                    final_list.append(key)
+        elif isinstance(value, list):
+            if target in value:
+                final_list.append(key)
+            elif ".*" in target:
+                target = target.replace("*", "")
+            for item in value:
+                if not item:
+                    continue
+                if (
+                    not exactmatch
+                    and helpers.get_no_module_name(item).startswith(
+                        helpers.get_no_module_name(target)
+                    )
+                    and key not in final_list
+                ):
+                    final_list.append(key)
+                if (
+                    exactmatch
+                    and helpers.get_no_module_name(item)
+                    == helpers.get_no_module_name(target)
+                    and key not in final_list
+                ):
+                    final_list.append(key)
+
+    return final_list
+
+
+def any_parent_has_count(tfdata: Dict[str, Any], target_resource: str) -> bool:
+    """Check if any parent resource has count/for_each attribute.
+
+    Args:
+        tfdata: Terraform data dictionary
+        target_resource: Resource to check parents for
+
+    Returns:
+        True if any parent has count attribute
+    """
+    parents_list = list_of_parents(tfdata["graphdict"], target_resource)
+    any_parent_has_count = False
+    # Check if any of the parents of the connections have a count property
+    for parent in parents_list:
+        if "~" in parent:
+            any_parent_has_count = True
+            break
+        c = (
+            tfdata["meta_data"][parent].get("count")
+            or tfdata["meta_data"][parent].get("for_each")
+            or tfdata["meta_data"][parent].get("desired_count")
+            or tfdata["meta_data"][parent].get("max_capacity")
+        )
+        if tfdata["meta_data"].get(parent) and isinstance(c, int):
+            any_parent_has_count = True
+    return any_parent_has_count
+
+
+def consolidated_node_check(
+    resource_type: str, tfdata: Dict[str, Any]
+) -> Union[str, bool]:
+    """Check if resource should be consolidated into a standard node.
+
+    Args:
+        resource_type: Resource type to check
+        tfdata: Terraform data dictionary (required for provider-specific config)
+
+    Returns:
+        Consolidated node name or False
+
+    Note:
+        This function now REQUIRES tfdata to load provider-specific CONSOLIDATED_NODES.
+        It no longer uses module-level defaults.
+    """
+    # Load provider-specific constants
+    config_constants = _get_provider_config_constants(tfdata)
+    CONSOLIDATED_NODES = config_constants["CONSOLIDATED_NODES"]
+
+    for checknode in CONSOLIDATED_NODES:
+        prefix = str(list(checknode.keys())[0])
+        if get_no_module_name(resource_type).startswith(prefix) and resource_type:
+            return checknode[prefix]["resource_name"]
+    return False
+
+
+def remove_all_items(test_list: List[str], item: str) -> List[str]:
+    """Remove all occurrences of item from list.
+
+    Args:
+        test_list: List to filter
+        item: Item to remove
+
+    Returns:
+        Filtered list
+    """
+    # using filter() + __ne__ to perform the task
+    # using filter() + __ne__ to perform the task
+    res = list(filter((item).__ne__, test_list))
+    return res
+
+
+def list_of_dictkeys_containing(
+    searchdict: Dict[str, Any], target_keyword: str
+) -> List[str]:
+    """Find all dictionary keys containing a keyword.
+
+    Args:
+        searchdict: Dictionary to search
+        target_keyword: Keyword to find in keys
+
+    Returns:
+        List of matching keys
+    """
+    final_list = list()
+    for item in searchdict:
+        if target_keyword in item:
+            final_list.append(item)
+    return final_list
+
+
+def cleanup_curlies(text: str) -> str:
+    """Remove curly braces and dollar signs from text.
+
+    Args:
+        text: Text to clean
+
+    Returns:
+        Cleaned text
+    """
+    text = str(text)
+    for ch in ["$", "{", "}"]:
+        if ch in text:
+            text = text.replace(ch, "")
+    return text.strip()
+
+
+def strip_var_curlies(s: str) -> str:
+    """Remove Terraform variable syntax ${} from string.
+
+    Args:
+        s: String with variable syntax
+
+    Returns:
+        String with variable syntax removed
+    """
+    final_string = ""
+    stack = []
+    if ".id}" in s:
+        s = s.replace(".id}", "}")
+    if "${" in s:
+        s = s.replace("${", "~")
+    for i in range(len(s)):
+        if s[i] == "~":
+            stack.append(s[i])
+        elif s[i] == "{":
+            stack.append(s[i])
+            final_string += s[i]
+        elif stack and stack[-1] == "~" and s[i] == "}":
+            stack.pop()
+            final_string += " "
+        elif stack and stack[-1] == "{" and s[i] == "}":
+            stack.pop()
+            final_string += s[i]
+        else:
+            final_string += s[i]
+    return final_string
+
+
+def cleanup(text: str) -> str:
+    """Remove special characters from text.
+
+    Args:
+        text: Text to clean
+
+    Returns:
+        Cleaned text
+    """
+    text = str(text)
+    for ch in [
+        "\\",
+        "`",
+        "*",
+        "{",
+        "}",
+        "(",
+        ")",
+        ">",
+        "!",
+        "$",
+        "'",
+        '"',
+        "  ",
+        ",",
+        "[",
+    ]:
+        if ch in text:
+            text = text.replace(ch, " ")
+    return text.strip()
+
+
+def extract_terraform_resource(text: str) -> List[str]:
+    """Extract Terraform resource references from string.
+
+    Args:
+        text: Text containing resource references
+
+    Returns:
+        List of resource references found
+    """
+    import re
+
+    results = []
+
+    # Pattern for aws_resource.name (with or without quotes/spaces)
+    aws_pattern = r"(aws_\w+\.\w+)"
+    aws_matches = re.findall(aws_pattern, text)
+    results.extend(aws_matches)
+
+    # Pattern for Azure resources (azurerm_, azuread_, azapi_)
+    azure_pattern = r"((?:azurerm|azuread|azapi)_\w+\.\w+)"
+    azure_matches = re.findall(azure_pattern, text)
+    results.extend(azure_matches)
+
+    # Pattern for GCP resources
+    gcp_pattern = r"(google_\w+\.\w+)"
+    gcp_matches = re.findall(gcp_pattern, text)
+    results.extend(gcp_matches)
+
+    # Pattern for module.name.resource.name[*].id
+    module_pattern = r"module\.(\w+)\.(\w+_\w+)\.(\w+)(?:\[\*?\])?(?:\.id)?"
+    module_matches = re.findall(module_pattern, text)
+    for match in module_matches:
+        results.append(f"module.{match[0]}.{match[1]}.{match[2]}")
+
+    return results
+
+
+def remove_terraform_functions(text: str) -> str:
+    """Remove Terraform functions from ${} expressions.
+
+    Keeps only the inner content of function calls.
+
+    Args:
+        text: Text with Terraform function calls
+
+    Returns:
+        Text with functions removed
+    """
+    pattern = r"\$\{([^}]+)\}"
+
+    def process_expression(match):
+        content = match.group(1)
+        # Common Terraform functions to remove
+        functions = [
+            "try",
+            "coalesce",
+            "lookup",
+            "element",
+            "length",
+            "join",
+            "split",
+            "format",
+            "formatlist",
+        ]
+
+        for func in functions:
+            func_pattern = rf"{func}\s*\(\s*([^,)]+)(?:\s*,\s*[^)]+)?\s*\)"
+            func_match = re.search(func_pattern, content)
+            if func_match:
+                return func_match.group(1)
+
+        return content
+
+    return re.sub(pattern, process_expression, text)
+
+
+def validate_no_shared_connections(
+    graphdict: Dict[str, List[str]], tfdata: Dict[str, Any]
+) -> Tuple[bool, List[str]]:
+    """Validate that no two group nodes share connections to the same resource.
+
+    This is critical for graphviz rendering. When multiple groups (subnets, AZs, etc.)
+    point to the same resource, it creates rendering issues. Resources should be
+    expanded into numbered instances (~1, ~2, etc.) to match their parent groups.
+
+    However, some resources are INTENTIONALLY shared across groups:
+    - Subnet groups (ElastiCache, RDS) - span multiple subnets by design
+    - Route table associations - connect route tables to subnets
+    - Non-drawable resources (no icon) - don't appear in visual diagram
+
+    Args:
+        graphdict: Graph dictionary mapping nodes to their connections
+        tfdata: Terraform data dictionary with provider config
+
+    Returns:
+        Tuple of (is_valid, list_of_errors)
+        - is_valid: True if no shared connections found, False otherwise
+        - list_of_errors: List of error messages describing violations
+
+    Example violations:
+        - aws_subnet.a → aws_instance.web
+        - aws_subnet.b → aws_instance.web
+        Result: ERROR - aws_instance.web should be aws_instance.web~1, aws_instance.web~2
+    """
+    config = _get_provider_config_constants(tfdata)
+    GROUP_NODES = config.get("GROUP_NODES", [])
+
+    # Resources that are INTENTIONALLY shared across groups (cross-group by design)
+    INTENTIONAL_SHARED_RESOURCES = [
+        "_subnet_group",  # aws_elasticache_subnet_group, aws_db_subnet_group, etc.
+        "_route_table_association",  # Route table associations
+        "_nat_gateway",  # NAT gateways can be shared
+        "_internet_gateway",  # Internet gateways span VPC
+        "_route_table",  # Route tables can be shared
+    ]
+
+    # Resources that are typically non-drawable (no icon/not visually rendered)
+    NON_DRAWABLE_RESOURCES = [
+        "aws_appautoscaling_policy",
+        "aws_appautoscaling_target",
+        "aws_iam_role_policy_attachment",
+        "aws_iam_policy",
+        "aws_cloudwatch_metric_alarm",
+        "aws_route_table_association",
+    ]
+
+    errors = []
+
+    # Build mapping of resource → list of parent groups
+    resource_to_parents = {}
+
+    for node, connections in graphdict.items():
+        # Check if this node is a group node
+        is_group = any(group_type in node for group_type in GROUP_NODES)
+        if not is_group:
+            continue
+
+        # For each connection from this group
+        for connection in connections:
+            # Skip if connection itself is a group or special node
+            if any(group_type in connection for group_type in GROUP_NODES):
+                continue
+            if connection.startswith("tv_") or connection.startswith("aws_group."):
+                continue
+
+            # Skip intentional shared resources (cross-group by design)
+            if any(
+                shared_type in connection
+                for shared_type in INTENTIONAL_SHARED_RESOURCES
+            ):
+                continue
+
+            # Skip non-drawable resources (not visually rendered)
+            if any(
+                non_drawable in connection for non_drawable in NON_DRAWABLE_RESOURCES
+            ):
+                continue
+
+            # Track which groups point to this connection
+            if connection not in resource_to_parents:
+                resource_to_parents[connection] = []
+            resource_to_parents[connection].append(node)
+
+    # Check for violations: any resource with multiple parent groups
+    for resource, parent_groups in resource_to_parents.items():
+        if len(parent_groups) > 1:
+            # Check if resource already has numbered instances (ends with ~N)
+            if "~" not in resource:
+                errors.append(
+                    f"SHARED CONNECTION VIOLATION: '{resource}' is connected from multiple groups: {parent_groups}. "
+                    f"This causes graphviz rendering issues. Resource should be expanded into numbered instances "
+                    f"({resource}~1, {resource}~2, etc.) to match each parent group."
+                )
+
+    return (len(errors) == 0, errors)
+
+
+def validate_graphdict(
+    graphdict: Dict[str, List[str]], tfdata: Dict[str, Any]
+) -> Tuple[bool, List[str]]:
+    """Run all validation checks on graphdict before rendering.
+
+    This function aggregates all validation checks to catch common issues
+    that cause rendering problems or incorrect diagrams.
+
+    Args:
+        graphdict: Graph dictionary mapping nodes to their connections
+        tfdata: Terraform data dictionary
+
+    Returns:
+        Tuple of (is_valid, list_of_all_errors)
+    """
+    all_errors = []
+
+    # Check 1: No shared connections between groups
+    valid, errors = validate_no_shared_connections(graphdict, tfdata)
+    if not valid:
+        all_errors.extend(errors)
+
+    # Future checks can be added here:
+    # - Check for circular dependencies
+    # - Check for orphaned nodes
+    # - Check for invalid node names
+    # - etc.
+
+    return (len(all_errors) == 0, all_errors)
+
+
+def delete_node(
+    tfdata: Dict[str, Any],
+    node_name: str,
+    remove_from_connections: bool = True,
+    delete_meta_data: bool = False,
+) -> None:
+    """Remove a node from graphdict and optionally from meta_data.
+
+    Args:
+        tfdata: Terraform data dictionary containing 'graphdict' and 'meta_data'
+        node_name: The node to delete
+        remove_from_connections: If True, also remove node_name from all
+            connection lists in graphdict. Set to False when the caller
+            handles connection cleanup separately.
+        delete_meta_data: If True, also remove from meta_data. Defaults to
+            False because later pipeline stages often need meta_data for
+            nodes that have been removed from graphdict.
+    """
+    tfdata["graphdict"].pop(node_name, None)
+    if delete_meta_data:
+        tfdata["meta_data"].pop(node_name, None)
+    if remove_from_connections:
+        for connections in tfdata["graphdict"].values():
+            if isinstance(connections, list) and node_name in connections:
+                connections.remove(node_name)
+
+
+def rename_node(
+    tfdata: Dict[str, Any],
+    old_name: str,
+    new_name: str,
+    update_connections: bool = True,
+    rename_meta_data: bool = False,
+) -> None:
+    """Rename a node in graphdict and optionally meta_data.
+
+    Args:
+        tfdata: Terraform data dictionary
+        old_name: Current node name
+        new_name: Desired new node name
+        update_connections: If True, replace old_name with new_name in all
+            connection lists using in-place index replacement to preserve ordering.
+        rename_meta_data: If True, also move meta_data from old_name to new_name.
+            Defaults to False because many callers only rename the graphdict key
+            while later pipeline stages still need meta_data at the old key.
+    """
+    if old_name not in tfdata["graphdict"]:
+        return
+    tfdata["graphdict"][new_name] = tfdata["graphdict"].pop(old_name)
+    if rename_meta_data and old_name in tfdata["meta_data"]:
+        tfdata["meta_data"][new_name] = tfdata["meta_data"].pop(old_name)
+    if update_connections:
+        for connections in tfdata["graphdict"].values():
+            if isinstance(connections, list) and old_name in connections:
+                idx = connections.index(old_name)
+                connections[idx] = new_name
+
+
+def safe_remove_connection(
+    tfdata: Dict[str, Any],
+    parent_node: str,
+    child_node: str,
+) -> bool:
+    """Safely remove child_node from parent_node's connection list.
+
+    Args:
+        tfdata: Terraform data dictionary
+        parent_node: The node whose connection list to modify
+        child_node: The node to remove from parent_node's connections
+
+    Returns:
+        True if the connection was found and removed, False otherwise.
+    """
+    connections = tfdata["graphdict"].get(parent_node)
+    if connections is not None and child_node in connections:
+        connections.remove(child_node)
+        return True
+    return False
+
+
+# Resolved Terraform-compatible binary: 'terraform' or 'tofu' (OpenTofu).
+# Set by the CLI --engine flag via set_tf_binary(); defaults to autodetection.
+_TF_BINARY: Optional[str] = None
+
+
+def set_tf_binary(engine: str = "auto") -> str:
+    """Resolve and store the Terraform-compatible binary to use.
+
+    Terraform and OpenTofu share an identical CLI for the subcommands
+    Terravision relies on (init, workspace, plan, show -json, graph), so the
+    only difference is the executable name.
+
+    Args:
+        engine: 'terraform', 'tofu', or 'auto'. With 'auto' we prefer
+            'terraform' when present on PATH and fall back to 'tofu'.
+
+    Returns:
+        The resolved binary name.
+    """
+    global _TF_BINARY
+    engine = (engine or "auto").lower()
+    if engine in ("terraform", "tofu"):
+        _TF_BINARY = engine
+    elif shutil.which("terraform"):
+        _TF_BINARY = "terraform"
+    elif shutil.which("tofu"):
+        _TF_BINARY = "tofu"
+    else:
+        # Neither found: keep 'terraform' so check_dependencies reports the
+        # missing-executable error against the default name.
+        _TF_BINARY = "terraform"
+    return _TF_BINARY
+
+
+def get_tf_binary() -> str:
+    """Return the resolved Terraform-compatible binary, autodetecting if unset."""
+    if _TF_BINARY is None:
+        return set_tf_binary("auto")
+    return _TF_BINARY
+
+
+def check_dependencies() -> None:
+    """Check if required command-line tools are available."""
+    dependencies = ["dot", "gvpr", "git", get_tf_binary()]
+    bundle_dir = Path(__file__).parent
+    import sys
+
+    sys.path.append(str(bundle_dir))
+    for exe in dependencies:
+        location = shutil.which(exe) or os.path.isfile(exe)
+        if location:
+            click.echo(f"  {exe} command detected: {location}")
+        else:
+            click.echo(
+                click.style(
+                    f"\n  ERROR: {exe} command executable not detected in path. Please ensure you have installed all required dependencies first",
+                    fg="red",
+                    bold=True,
+                )
+            )
+            exit()
+
+
+def check_terraform_version() -> None:
+    """Validate the Terraform/OpenTofu version is compatible.
+
+    Both engines report a ``v1.x.x`` line (``Terraform v1.x.x`` /
+    ``OpenTofu v1.x.x``), so the same major-version check covers both.
+    """
+    binary = get_tf_binary()
+    try:
+        result = subprocess.run(
+            [binary, "-v"], capture_output=True, text=True, check=True
+        )
+        version_output = result.stdout
+
+        version_line = version_output.split("\n")[0]
+        print(f"  {binary} version detected: {version_line}")
+        tf_version = version_line.split(" ")[1].replace("v", "")
+        version_major = tf_version.split(".")[0]
+
+        if version_major != "1":
+            click.echo(
+                click.style(
+                    f"\n  ERROR: {binary} version '{tf_version}' is not supported. Please upgrade to >= v1.0.0",
+                    fg="red",
+                    bold=True,
+                )
+            )
+            exit()
+    except (subprocess.CalledProcessError, IndexError, FileNotFoundError) as e:
+        click.echo(
+            click.style(
+                f"\n  ERROR: Failed to check {binary} version: {e}",
+                fg="red",
+                bold=True,
+            )
+        )
+        exit()
+
+
+_WSL_DETECTED: Optional[bool] = None
+
+
+def is_wsl() -> bool:
+    """Detect whether we're running under WSL (1 or 2).
+
+    Caches the result so repeated callers don't re-read /proc/version.
+    """
+    global _WSL_DETECTED
+    if _WSL_DETECTED is not None:
+        return _WSL_DETECTED
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        _WSL_DETECTED = True
+        return True
+    try:
+        _WSL_DETECTED = "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        _WSL_DETECTED = False
+    return _WSL_DETECTED
+
+
+def wsl_open(path: Union[str, "Path"]) -> bool:
+    """Open a file/URL on WSL via ``wslview``.
+
+    WSL-only helper. Callers MUST gate this with ``is_wsl()`` and
+    keep their non-WSL opener (``click.launch``, ``webbrowser.open``,
+    Graphviz ``view=True``, etc.) for every other platform. We delegate
+    to ``wslview`` (from the ``wslu`` package) because Linux's normal
+    ``xdg-open`` lookup chain is broken on WSL — the WSL image has no
+    real desktop database, so xdg-open finds no handler. ``wslview``
+    calls back into Windows and uses the host's file associations.
+
+    Returns ``True`` on success, ``False`` if ``wslview`` is missing or
+    failed (a warning is printed in both cases).
+    """
+    target = str(path)
+    try:
+        subprocess.run(["wslview", target], check=True)
+        return True
+    except FileNotFoundError:
+        click.echo(
+            click.style(
+                "  WSL detected but `wslview` is not installed. "
+                "Install with: sudo apt install wslu",
+                fg="yellow",
+            ),
+            err=True,
+        )
+        return False
+    except subprocess.CalledProcessError as exc:
+        click.echo(
+            click.style(
+                f"  wslview failed to open {target}: {exc}",
+                fg="yellow",
+            ),
+            err=True,
+        )
+        return False
