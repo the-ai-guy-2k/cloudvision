@@ -22,6 +22,7 @@ This repository contains validated professional engineering documentation for th
 
 | Document | Path |
 |----------|------|
+| **Documentation passdown** (cycle closeout) | [PROJECT_DOCUMENTATION/REPO_DOCUMENTATION_PASSDOWN.md](PROJECT_DOCUMENTATION/REPO_DOCUMENTATION_PASSDOWN.md) |
 | **Capabilities & Limitations** (what this version can / cannot do) | [PROJECT_DOCUMENTATION/CAPABILITIES_AND_LIMITATIONS.md](PROJECT_DOCUMENTATION/CAPABILITIES_AND_LIMITATIONS.md) |
 | Professional documentation index | [PROJECT_DOCUMENTATION/](PROJECT_DOCUMENTATION/) |
 | Validation & discovery reports | [PROJECT_DOCUMENTATION/reports/](PROJECT_DOCUMENTATION/reports/) |
@@ -36,6 +37,7 @@ This repository contains validated professional engineering documentation for th
 ## Table of Contents
 
 - [Professional Engineering Documentation](#professional-engineering-documentation)
+- [Documentation passdown](PROJECT_DOCUMENTATION/REPO_DOCUMENTATION_PASSDOWN.md)
 - [Watch a 4-Minute Intro](#watch-a-4-minute-intro)
 - [What is CloudVision?](#what-is-cloudvision)
 - [Why CloudVision?](#why-cloudvision)

@@ -30,6 +30,7 @@
 | P-017 | Static → static validation → runtime → representative → reconciliation | ENGINE-CANDIDATE PATTERN |
 | P-018 | Capability claim → evidence level → limitation → risk handoff → profession impact | ENGINE-CANDIDATE PATTERN |
 | P-019 | Place limitations by professional relevance (not dump all findings everywhere) | ENGINE-CANDIDATE PATTERN |
+| P-020 | Final passdown + Engine pack extraction for future QEN consumption | ENGINE-CANDIDATE PATTERN |
 
 ---
 
@@ -168,6 +169,13 @@ STATIC DOCS (ZEP-003) → STATIC VALIDATION (ZEP-004) → RUNTIME (ZEP-005) → 
 **Observed:** CV-RT-001 emphasized in Software/DevOps/Architecture; CV-RT-005 mainly Software tests; CV-RT-002 mainly DevOps/tooling — not identically pasted into all four.  
 **Why useful:** Avoids noise; readers see what matters for their lens.  
 **Caveat:** Cross-document audit still required so severity/IDs stay consistent.
+
+### P-020 — Final passdown + Engine pack extraction
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed (ZEP-008):** CloudVision-specific `REPO_DOCUMENTATION_PASSDOWN.md` plus generic `repo-documentation-engine/` pack (engine + templates) published for future QEN consumption; docs branch pushed for remote preservation.  
+**Why useful:** Separates product Current Truth from reusable methodology; prevents lessons remaining trapped in chat.  
+**Caveat:** Engine patterns remain candidates until multi-repo recurrence elevates them.
 
 ---
 
