@@ -47,7 +47,9 @@ CloudVision **analyzes and visualizes** declared infrastructure from IaC. It doe
 
 ### Terraform / OpenTofu
 
-**REPOSITORY-EVIDENCED:** Subprocess invocation of `terraform` binary; local backend override written to neutralize remote state backends; Terraform Cloud `cloud {}` blocks stripped during analysis. OpenTofu compatibility is **REASONABLE INTERPRETATION** (terraform-compatible CLI) — not separately validated in CloudVision remote commit evidence.
+**REPOSITORY-EVIDENCED:** Subprocess invocation of a Terraform-compatible binary selected by `--engine` (`terraform`, `tofu`, or `auto` via `helpers.set_tf_binary()`); local backend override written to neutralize remote state backends; Terraform Cloud `cloud {}` blocks stripped during analysis.
+
+**Validation boundary:** Bootstrap re-entry validation used Terraform planfile/graph paths; OpenTofu execution is code-supported but not separately documented as validated at this CloudVision baseline.
 
 ### Terragrunt
 
@@ -178,7 +180,7 @@ Treat as broader evolution context only — not current infrastructure engineeri
 - No verified production customer deployments
 - No CloudVision-specific cloud integration test execution record on remote
 - Equal multi-cloud support not established
-- Live OpenTofu validation not separately documented at baseline
+- OpenTofu execution not separately validated in bootstrap re-entry (code path exists via `--engine tofu`)
 
 ---
 

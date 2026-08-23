@@ -37,7 +37,7 @@ Architecture described here reflects `origin/main` @ `b3261a7` only. Uncommitted
 │  Optional: plan JSON, graph    ▼                         │
 │  DOT, tfdata JSON replay   Diagram / HTML / JSON        │
 └─────────────────────────────────────────────────────────┘
-         External tooling: terraform/tofu, dot, Graphviz
+         External tooling: terraform or tofu (--engine), dot, Graphviz
          No required cloud API calls for core path
 ```
 
@@ -159,7 +159,7 @@ The CLI is the sole application boundary at this baseline:
 
 | Dependency | Role |
 |------------|------|
-| Terraform / OpenTofu | Plan and graph generation (subprocess) |
+| Terraform / OpenTofu | Plan and graph generation via subprocess; `--engine` selects `terraform`, `tofu`, or `auto` (prefers `terraform` on PATH) |
 | Terragrunt | Optional multi-module orchestration |
 | Graphviz (`dot`, `gvpr`) | Diagram layout and rendering |
 | Git | Remote source clone |
@@ -222,4 +222,4 @@ Upstream CI, Docker, and publish workflows remain in tree; provenance of each fi
 
 ## Maturity statement
 
-Architecture at `b3261a7` is a **Foundation / Baseline** — a proven TerraVision-derived local analysis and visualization pipeline. Not a completed final CloudVision product, production service, or PAPEV artifact.
+Architecture at `b3261a7` is a **Foundation / Baseline** — an evidenced TerraVision-derived local analysis and visualization pipeline (locally validated per re-entry doc). Not a completed final CloudVision product, production service, or PAPEV-complete artifact.

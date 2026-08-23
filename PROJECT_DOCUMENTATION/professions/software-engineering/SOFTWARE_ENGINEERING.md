@@ -60,8 +60,8 @@ Shared pipeline function: `compile_tfdata()` — all commands compile enriched `
 Cross-cutting CLI behavior:
 
 - `--debug` toggles verbose output and partial `tfdata.json` export on failure
-- `--source`, `--varfile`, `--workspace`, `--annotate`, `--planfile`, `--graphfile`, `--upgrade`, `--ai-annotate`
-- Preflight checks via `helpers`; user-friendly `TerravisionError` handling in `_safe_compile_tfdata()`
+- `--source`, `--varfile`, `--workspace`, `--annotate`, `--planfile`, `--graphfile`, `--upgrade`, `--ai-annotate`, `--engine` (`auto` / `terraform` / `tofu`)
+- Preflight via `preflight_check()` (calls `helpers.set_tf_binary()`, dependency checks); user-friendly `TerravisionError` handling in `_safe_compile_tfdata()`
 
 **NOT IMPLEMENTED at baseline:** `report` command, `cloudvision` console-script alias.
 
