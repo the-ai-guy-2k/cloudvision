@@ -1,7 +1,7 @@
-# Repo Documentation Engine — Pattern Capture (ACI-ZEP-005)
+# Repo Documentation Engine — Pattern Capture
 
-**ACI:** ACI-ZEP-005  
-**Project context:** CloudVision runtime assessment  
+**ACI:** ACI-ZEP-005 / **extended ACI-ZEP-006**  
+**Project context:** CloudVision runtime + representative validation + discoverability docs  
 **Purpose:** Capture reusable methodology patterns demonstrated or materially informed by this cycle.  
 **Rule:** Do not declare a pattern universally valid merely because it occurred once.
 
@@ -14,13 +14,19 @@
 | P-001 | Isolated clean tip worktree for dirty-workspace repos | ENGINE-CANDIDATE PATTERN |
 | P-002 | Short filesystem path for Windows long-path fixtures | OBSERVED PATTERN |
 | P-003 | Separate execution success from functional correctness | ENGINE-CANDIDATE PATTERN |
-| P-004 | Prefer repository fixtures with expected-output JSON | REPEATED PATTERN |
+| P-004 | Prefer repository fixtures with expected-output JSON | **REPEATED PATTERN** (ZEP-006) |
 | P-005 | Explicit PATH mutation recording for tooling prerequisites | OBSERVED PATTERN |
-| P-006 | Exit-code verification after printed ERROR | ENGINE-CANDIDATE PATTERN |
+| P-006 | Exit-code verification after printed ERROR | **REPEATED PATTERN** (ZEP-006) |
 | P-007 | Scope-vs-defect control for deferred features | REPEATED PATTERN |
 | P-008 | Build-QEN handoff as intelligence, not authorization | ENGINE-CANDIDATE PATTERN |
 | P-009 | Document professional-doc impact without editing prof docs yet | OBSERVED PATTERN |
 | P-010 | Evidence-level ladder (repo → runtime → representative → operational) | ENGINE-CANDIDATE PATTERN |
+| P-011 | Small diverse fixture set to justify Level 2→3 | ENGINE-CANDIDATE PATTERN |
+| P-012 | Provider existence ≠ provider parity | ENGINE-CANDIDATE PATTERN |
+| P-013 | Failure-path matrix (good vs bad exit codes) | ENGINE-CANDIDATE PATTERN |
+| P-014 | Capabilities & Limitations single entry doc | ENGINE-CANDIDATE PATTERN |
+| P-015 | README TOC + professional-doc discoverability | OBSERVED PATTERN |
+| P-016 | Preserve dirty local evolution while committing docs README | OBSERVED PATTERN |
 
 ---
 
@@ -92,9 +98,51 @@
 ### P-010 — Evidence-level ladder
 
 **Classification:** ENGINE-CANDIDATE PATTERN  
-**Observed:** Explicit LEVEL 1–4 model; this ACI targeted Level 2; refused to claim Level 3/4.  
+**Observed:** Explicit LEVEL 1–4 model; ZEP-005 targeted Level 2; ZEP-006 advanced selected claims to Level 3 only after diverse fixtures matched expected outputs.  
 **Why useful:** Prevents overclaiming from single-fixture success.  
 **Caveat:** Operators may push to inflate levels; resist without broader inputs.
+
+### P-011 — Small diverse fixture set to justify Level 2→3
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** Four AWS families (networking, storage/CDN, messaging, API/serverless) plus Azure AKS and two GCP fixtures; all exact graphdata matches.  
+**Why useful:** “Representative” does not require exhaustive coverage—material diversity + objective expected-output checks were enough to strengthen claims.  
+**Caveat:** Still fixture/JSON-replay scoped; live plan paths not advanced.
+
+### P-012 — Provider existence ≠ provider parity
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** Azure and GCP runtime success recorded separately from AWS; docs explicitly forbid parity inference.  
+**Why useful:** Multi-cloud marketing claims are easily over-read from one green Azure/GCP run.  
+**Caveat:** Even Level 3 existence is not catalog completeness.
+
+### P-013 — Failure-path matrix (good vs bad exit codes)
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** Missing file / bad JSON → exit 1; missing Graphviz → exit 0 with ERROR.  
+**Why useful:** Contrasting failure modes reveals which errors automation can trust.  
+**Caveat:** Shell wrappers may alter perceived exit status.
+
+### P-014 — Capabilities & Limitations single entry doc
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** `PROJECT_DOCUMENTATION/CAPABILITIES_AND_LIMITATIONS.md` consolidates can/cannot/deferred with evidence levels.  
+**Why useful:** Engineers need one discoverable answer without reading all profession papers.  
+**Caveat:** Must stay synchronized when validation advances (updated in same ACI as new evidence).
+
+### P-015 — README TOC + professional-doc discoverability
+
+**Classification:** OBSERVED PATTERN  
+**Observed:** README gains TOC and a top “Professional Engineering Documentation” table with relative links—no Zepline jargon required.  
+**Why useful:** GitHub visitors find validated docs without prior process knowledge.  
+**Caveat:** Do not rewrite entire README; additive discoverability only.
+
+### P-016 — Preserve dirty local evolution while committing docs README
+
+**Classification:** OBSERVED PATTERN  
+**Observed:** Local uncommitted README backed up, HEAD baseline patched for TOC commit, local backup restored after commit.  
+**Why useful:** Documentation branch can improve discoverability without discarding excluded local evolution.  
+**Caveat:** Easy to get wrong; verify post-commit working tree still holds local README changes.
 
 ---
 
@@ -110,7 +158,16 @@
 8. Run feasible tests; treat failures as evidence  
 9. Classify risks (severity × confidence)  
 10. Emit runtime report + Build-QEN handoff + pattern capture  
-11. Commit documentation only
+11. Commit documentation only  
+
+### Representative extension (ZEP-006)
+
+12. Select small diverse fixture set (multi-provider)  
+13. Compare graphdata to expected JSON for objective correctness  
+14. Spot-check HTML/PNG for domain terms  
+15. Exercise engine flags / failure paths  
+16. Publish Capabilities & Limitations + README discoverability  
+17. Advance evidence levels only where justified  
 
 ---
 
@@ -119,10 +176,11 @@
 | Static claim | Runtime revelation |
 |--------------|-------------------|
 | Graphviz required | Install ≠ PATH discoverability on Windows |
-| CLI errors on missing deps | Exit code may still be 0 |
+| CLI errors on missing deps | Exit code may still be 0 (vs exit 1 for bad JSON/missing file) |
 | Re-entry draw recipe works | Topology correct but source footer misleading |
-| graphdata code-evidenced | Now independently runtime-validated for bastion fixture |
+| graphdata code-evidenced | Level 2 then Level 3 across fixtures |
 | Package branded CloudVision | Runtime help still TerraVision |
+| “Multi-cloud” in README | Azure/GCP runtime exists; parity still unproven |
 
 ---
 
@@ -130,4 +188,6 @@
 
 - “Python 3.14 always works” — single-host observation only  
 - “478/485 tests is the product quality bar” — environment-dependent failures  
-- “AWS bastion success implies Azure/GCP parity” — contradicted by evidence-level model
+- “AWS bastion success implies Azure/GCP parity” — contradicted by evidence-level model  
+- “Six fixtures imply production readiness” — still Foundation / Baseline  
+- “OpenTofu install + `--engine tofu` on JSON = live tofu validated” — binary not invoked on replay path  

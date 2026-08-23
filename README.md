@@ -16,6 +16,42 @@ CloudVision is a PAPEV foundation project built on [TerraVision](https://github.
 
 ---
 
+## Professional Engineering Documentation
+
+This repository contains validated professional engineering documentation for the CloudVision baseline published on `origin/main`. Start here:
+
+| Document | Path |
+|----------|------|
+| **Capabilities & Limitations** (what this version can / cannot do) | [PROJECT_DOCUMENTATION/CAPABILITIES_AND_LIMITATIONS.md](PROJECT_DOCUMENTATION/CAPABILITIES_AND_LIMITATIONS.md) |
+| Professional documentation index | [PROJECT_DOCUMENTATION/](PROJECT_DOCUMENTATION/) |
+| Validation & discovery reports | [PROJECT_DOCUMENTATION/reports/](PROJECT_DOCUMENTATION/reports/) |
+| Profession docs | [PROJECT_DOCUMENTATION/professions/](PROJECT_DOCUMENTATION/professions/) |
+| Software Engineering | [SOFTWARE_ENGINEERING.md](PROJECT_DOCUMENTATION/professions/software-engineering/SOFTWARE_ENGINEERING.md) |
+| Solution / Systems Architecture | [SOLUTION_ARCHITECTURE.md](PROJECT_DOCUMENTATION/professions/solution-architecture/SOLUTION_ARCHITECTURE.md) |
+| Cloud / Infrastructure Engineering | [CLOUD_INFRASTRUCTURE_ENGINEERING.md](PROJECT_DOCUMENTATION/professions/cloud-infrastructure-engineering/CLOUD_INFRASTRUCTURE_ENGINEERING.md) |
+| DevOps Engineering | [DEVOPS_ENGINEERING.md](PROJECT_DOCUMENTATION/professions/devops-engineering/DEVOPS_ENGINEERING.md) |
+
+---
+
+## Table of Contents
+
+- [Professional Engineering Documentation](#professional-engineering-documentation)
+- [Watch a 4-Minute Intro](#watch-a-4-minute-intro)
+- [What is CloudVision?](#what-is-cloudvision)
+- [Why CloudVision?](#why-cloudvision)
+- [Supported Cloud Providers](#supported-cloud-providers)
+- [Quick Start](#quick-start)
+- [Try the Interactive Demos](#try-the-interactive-demos)
+- [Basic Usage](#basic-usage)
+- [Documentation](#documentation)
+- [FAQ](#faq)
+- [Contributing](#contributing)
+- [Support](#support)
+- [License](#license)
+- [Acknowledgments](#acknowledgments)
+
+---
+
 ## Watch a 4-Minute Intro
 
 [![TerraVision intro video](./images/youtube-thumbnail.png)](https://youtu.be/bTrWHBI2mF4)

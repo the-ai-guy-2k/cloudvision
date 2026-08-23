@@ -1,6 +1,6 @@
 # CloudVision — Build QEN Functional Risk Handoff
 
-**ACI:** ACI-ZEP-005  
+**ACI:** ACI-ZEP-005 (origin) / **updated ACI-ZEP-006**  
 **From:** Zepline / CAE (Repo Documentation Engine)  
 **To:** Build QEN  
 **Status:** Engineering-intelligence handoff — **NOT build authorization**  
@@ -13,7 +13,7 @@
 
 **FUNCTIONAL WITH LIMITATIONS**
 
-Primary path (AWS bastion JSON replay / controlled pregenerated inputs) executed successfully for `draw`, `visualise`, and `graphdata` when Graphviz is on PATH. Material environmental and operator-feedback risks remain. Live Terragrunt/OpenTofu/non-AWS runtime not established this cycle.
+**ZEP-006 update:** JSON-replay `draw` / `visualise` / `graphdata` advanced to **Level 3** across representative AWS, Azure, and GCP fixtures (exact graphdata matches). OpenTofu `--engine tofu` preflight/replay validated (Level 2). Live Terragrunt and live OpenTofu/Terraform plan paths remain unvalidated. High-severity CV-RT-001 / CV-RT-002 unchanged.
 
 Zepline did **not** fix, refactor, or resolve any finding.
 
@@ -29,6 +29,7 @@ Zepline did **not** fix, refactor, or resolve any finding.
 **AFFECTED PRIMARY FUNCTION:** Visualization / topology output (operator automation & CI gating)  
 **EVIDENCE:** Runtime reproduction; `modules/helpers.py` `check_dependencies()` calls bare `exit()`  
 **REPRODUCTION / OBSERVATION:** Remove Graphviz from PATH; run `terravision visualise --source tests/json/bastion-tfdata.json`. Prints red ERROR for missing `dot`; `$LASTEXITCODE` / process exit status is **0**.  
+**ZEP-006 ADDITIONAL EVIDENCE:** Reproduced with `terravision draw` (same ERROR, exit **0**). Contrast: missing source file and invalid JSON correctly exit **1**.  
 **EXPECTED BEHAVIOR:** Non-zero exit on fatal dependency failure.  
 **OBSERVED / EVIDENCED BEHAVIOR:** Error message + exit code 0.  
 **FUNCTIONAL IMPACT:** Scripts/CI can treat failed visualization runs as success; silent pipeline green.  
@@ -167,12 +168,17 @@ terravision draw --planfile tests/json/bastion-plan.json \
 
 - Live `terraform init/plan` of fixture directories (non-replay)
 - Git URL source ingestion
-- Azure/GCP end-to-end diagram correctness
+- Azure/GCP coverage beyond the ZEP-006 fixture sample (parity still unproven)
 - Terragrunt multi-module runtime
-- OpenTofu `--engine tofu` runtime differences
+- Live OpenTofu plan/graph (engine flag on JSON replay only)
 - Full `tests/integration_test.py` suite
 - Docker image execution of CloudVision baseline
 - Large/complex real customer IaC
+
+### ZEP-006 evidence that reduced some prior “untested” gaps
+
+- Azure AKS + GCP three-tier/compute JSON-replay paths: **runtime OK** (existence, not parity)
+- `--engine tofu` preflight detection + JSON-replay success with OpenTofu 1.12.5 installed
 
 ---
 
@@ -180,13 +186,15 @@ terravision draw --planfile tests/json/bastion-plan.json \
 
 | Priority | Finding | Title |
 |----------|---------|-------|
-| **P1** | CV-RT-001 | Preflight `exit()` → exit code 0 |
+| **P1** | CV-RT-001 | Preflight `exit()` → exit code 0 (**strengthened ZEP-006**) |
 | **P1** | CV-RT-002 | Graphviz PATH blocks primary function on Windows |
 | **P2** | CV-RT-003 | Misleading source footer when plan/source mismatch |
 | **P2** | CV-RT-004 | Weaker enrichment on planfile path vs tfdata replay |
 | **P2** | CV-RT-005 | Windows path separator test/product fragility |
 | **P3** | CV-RT-006 | TerraVision runtime branding vs CloudVision docs |
-| **INFORMATIONAL** | — | Deferred reports/parity; untested engines/providers |
+| **INFORMATIONAL** | — | Deferred reports/parity; remaining untested live paths |
+
+**ZEP-006:** No new finding IDs. No severity changes. CV-RT-001 confidence remains CONFIRMED with additional reproduction.
 
 No **P0** (primary function not fully blocked when prerequisites met).
 
