@@ -27,6 +27,9 @@
 | P-014 | Capabilities & Limitations single entry doc | ENGINE-CANDIDATE PATTERN |
 | P-015 | README TOC + professional-doc discoverability | OBSERVED PATTERN |
 | P-016 | Preserve dirty local evolution while committing docs README | OBSERVED PATTERN |
+| P-017 | Static → static validation → runtime → representative → reconciliation | ENGINE-CANDIDATE PATTERN |
+| P-018 | Capability claim → evidence level → limitation → risk handoff → profession impact | ENGINE-CANDIDATE PATTERN |
+| P-019 | Place limitations by professional relevance (not dump all findings everywhere) | ENGINE-CANDIDATE PATTERN |
 
 ---
 
@@ -144,6 +147,28 @@
 **Why useful:** Documentation branch can improve discoverability without discarding excluded local evolution.  
 **Caveat:** Easy to get wrong; verify post-commit working tree still holds local README changes.
 
+### P-017 — Static → runtime → representative → reconciliation ladder
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed (CloudVision cycle):**  
+STATIC DOCS (ZEP-003) → STATIC VALIDATION (ZEP-004) → RUNTIME (ZEP-005) → REPRESENTATIVE (ZEP-006) → PROFESSION RECONCILIATION (ZEP-007).  
+**Why useful:** Prevents profession docs from freezing at Level 1 when stronger evidence later exists; keeps product tip stable while documentation truth advances.  
+**Caveat:** Reconciliation must not invent Level 4 or parity; only advance earned claims.
+
+### P-018 — Capability → level → limitation → handoff → profession impact
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** Capabilities doc + Build-QEN handoff findings (CV-RT-*) mapped into Software/Architecture/Cloud/DevOps with discipline-specific wording.  
+**Why useful:** Keeps risk inventory, concise capability sheet, and profession narratives aligned without contradiction.  
+**Caveat:** Handoff remains intelligence, not build authorization; profession docs must not “close” findings.
+
+### P-019 — Place limitations by professional relevance
+
+**Classification:** ENGINE-CANDIDATE PATTERN  
+**Observed:** CV-RT-001 emphasized in Software/DevOps/Architecture; CV-RT-005 mainly Software tests; CV-RT-002 mainly DevOps/tooling — not identically pasted into all four.  
+**Why useful:** Avoids noise; readers see what matters for their lens.  
+**Caveat:** Cross-document audit still required so severity/IDs stay consistent.
+
 ---
 
 ## Effective Runtime Sequence (this cycle)
@@ -168,6 +193,8 @@
 15. Exercise engine flags / failure paths  
 16. Publish Capabilities & Limitations + README discoverability  
 17. Advance evidence levels only where justified  
+18. Reconcile profession docs to Level 2/3 truth without fixing product defects (ZEP-007)  
+19. Cross-audit capabilities sheet, handoff, and profession docs for consistency  
 
 ---
 

@@ -1,30 +1,31 @@
 # CloudVision — Solution / Systems Architecture
 
-**ACI:** ACI-ZEP-003  
-**Baseline:** `origin/main` @ `b3261a7`  
+**ACI:** ACI-ZEP-003 (authored) / **reconciled ACI-ZEP-007**  
+**Baseline:** `origin/main` @ `b3261a7` (product tip unchanged)  
 **Maturity:** Foundation / Baseline  
-**Governing artifacts:** `REPO_CURRENT_TRUTH_DISCOVERY.md`, `VERIFIED_SOLUTION_INTENT.md`
+**Primary function status:** **FUNCTIONAL WITH LIMITATIONS**  
+**Governing artifacts:** discovery, intent, runtime (ZEP-005), representative (ZEP-006), capabilities, Build-QEN handoff
 
 ## Classification legend
 
 | Tag | Meaning |
 |-----|---------|
-| **REPOSITORY-EVIDENCED** | Committed at `b3261a7` |
+| **LEVEL 1** | Repository-evidenced |
+| **LEVEL 2** | Runtime-validated |
+| **LEVEL 3** | Representative-input validated |
+| **LEVEL 4** | Operationally validated — **not established** |
 | **ACCEPTED OPERATOR INTENT** | Authorized in ACI-ZEP-002 |
-| **REASONABLE INTERPRETATION** | Technical inference from structure |
 | **NOT ESTABLISHED / DEFERRED** | Not evidenced or explicitly deferred |
 
 ## Remote-only scope
 
-Architecture described here reflects `origin/main` @ `b3261a7` only. Uncommitted local evolution is excluded.
+Architecture for `origin/main` @ `b3261a7` only. Uncommitted local evolution excluded. Runtime/representative evidence advances *confidence in documented paths*, not product tip.
 
 ---
 
 ## System context
 
-**ACCEPTED OPERATOR INTENT:** CloudVision provides infrastructure understanding by converting IaC into human-readable representations.
-
-**REPOSITORY-EVIDENCED context:**
+**ACCEPTED OPERATOR INTENT:** Convert IaC into human-readable infrastructure representations.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -41,51 +42,65 @@ Architecture described here reflects `origin/main` @ `b3261a7` only. Uncommitted
          No required cloud API calls for core path
 ```
 
-**Boundary:** Analysis and visualization of declared infrastructure — not infrastructure deployment or runtime monitoring.
+**Boundary:** Analysis and visualization — **not** provisioning, deployment, or live monitoring. No `terraform apply` in validation.
 
 ---
 
 ## Architectural purpose
 
-Convert Terraform/Terragrunt (or replay inputs) into enriched topology (`tfdata`) and render operational-understanding outputs: static diagrams, interactive HTML, and graph JSON.
+Convert Terraform/Terragrunt (or replay inputs) into enriched topology (`tfdata`) and render static diagrams, interactive HTML, and graph JSON.
 
 **Product role:** Infrastructure Understanding / Visualization **Foundation**.
 
 ---
 
+## Validated architectural chain
+
+| Stage | Documented behavior | Evidence |
+|-------|---------------------|----------|
+| Input | JSON replay, planfile, live TF/TG/Git (coded) | JSON replay **Level 3**; planfile **Level 2**; live TF/TG/Git **Level 1** |
+| Processing | validate → acquire → graph → parse → enrich | Level 3 exercised on JSON-replay path |
+| Resource/relationship model | `tfdata` / handlers / provider detection | Level 3 correspondence on representative fixtures |
+| Graph/topology | adjacency + enrichment | Level 3 (`graphdata` exact expected matches) |
+| Output | `draw` / `visualise` / `graphdata` | Level 3 (outputs inspected) |
+
+Representative execution **supports** the documented architecture for **validated paths**. It does **not** runtime-validate every ingest branch.
+
+---
+
 ## Input → processing → output
 
-### Inputs (REPOSITORY-EVIDENCED)
+### Inputs
 
-| Input type | Mechanism |
-|------------|-----------|
-| Local `.tf` tree | `tfwrapper` subprocess plan + graph |
-| Git URL | Clone via `gitlibs`, then Terraform path |
-| Terragrunt layout | `tgwrapper` single or multi-module |
-| Pregenerated plan JSON + graph DOT | Offline replay via `process_pregenerated_source()` |
-| Saved `.json` tfdata | Direct load; skip Terraform execution |
+| Input type | Mechanism | Evidence level |
+|------------|-----------|----------------|
+| Saved `.json` tfdata | Direct load | **3** (representative) |
+| Pregenerated plan + graph DOT | Offline plan path | **2** (limited) |
+| Local `.tf` tree | `tfwrapper` plan + graph | **1** |
+| Git URL | `gitlibs` + Terraform | **1** |
+| Terragrunt layout | `tgwrapper` | **1** |
 
 ### Processing stages
 
-1. **Validation** — source existence, plan/graph consistency, Terragrunt detection
-2. **Acquisition** — Terraform/Terragrunt execution or JSON load
-3. **Graph build** — plan/graph → internal relationship structure
-4. **Parse & merge** — HCL source metadata via `fileparser` + `interpreter`
-5. **Enrichment** — provider detection, resource handlers, graphmaker, transformers
-6. **Optional overlays** — YAML annotations, LLM-generated labels
-7. **Render** — command-selected output adapter
+1. Validation  
+2. Acquisition  
+3. Graph build  
+4. Parse & merge  
+5. Enrichment  
+6. Optional overlays  
+7. Render  
 
-### Outputs (implemented)
+### Outputs
 
-| Output | Commands |
-|--------|----------|
-| Static architecture diagram | `draw` |
-| Interactive HTML diagram | `visualise` |
-| Topology adjacency JSON | `graphdata` |
+| Output | Command | Evidence |
+|--------|---------|----------|
+| Static diagram | `draw` | Level 3 |
+| Interactive HTML | `visualise` | Level 3 |
+| Topology JSON | `graphdata` | Level 3 |
 
-### Named targets (not implemented)
+### Deferred (not implemented)
 
-Inventory, Operator Report, Manager Report — **deferred / not at baseline**.
+Inventory, Operator Report, Manager Report.
 
 ---
 
@@ -96,130 +111,106 @@ Inventory, Operator Report, Manager Report — **deferred / not at baseline**.
                     │  terravision.py  │
                     │  (CLI + compile) │
                     └────────┬─────────┘
-                             │
          ┌───────────────────┼───────────────────┐
          ▼                   ▼                   ▼
-   ┌───────────┐      ┌────────────┐      ┌─────────────┐
-   │ tfwrapper │      │ tgwrapper  │      │ validators  │
-   │ Terraform │      │ Terragrunt │      │ input gates │
-   └─────┬─────┘      └──────┬─────┘      └─────────────┘
-         │                   │
+   tfwrapper            tgwrapper            validators
          └─────────┬─────────┘
                    ▼
-            ┌─────────────┐
-            │ fileparser  │
-            │ interpreter │
-            │ plan_resolver│
-            └──────┬──────┘
+            fileparser / interpreter / plan_resolver
                    ▼
-            ┌─────────────┐
-            │ graphmaker  │
-            │ resource_   │
-            │ handlers_*  │
-            │ provider_   │
-            │ detector    │
-            └──────┬──────┘
+            graphmaker / resource_handlers_* / provider_detector
                    ▼
               tfdata (graph)
-                   │
          ┌─────────┼─────────┐
          ▼         ▼         ▼
     drawing   html_renderer  JSON export
-    drawio_emitter
 ```
 
-**REASONABLE INTERPRETATION:** Monolithic CLI architecture — no separate API server, database, or queue. Shared compile pipeline with pluggable renderers.
+Monolithic local CLI — no API server, database, or queue evidenced.
 
 ---
 
 ## CLI boundary
 
-The CLI is the sole application boundary at this baseline:
-
-- No HTTP service evidenced
-- No plugin host beyond Python module imports
-- Configuration via CLI flags and environment (AI backends)
-- State is ephemeral per run (`tfdata` in memory; optional debug export)
+Sole application boundary: ephemeral per-run state; flags/env for AI backends; no multi-tenant service.
 
 ---
 
 ## Resource and provider abstraction
 
-**REPOSITORY-EVIDENCED:**
+Prefix-based detection (`aws_`, `azurerm_`, `google_`); provider handlers; `resource_classes/` presentation.
 
-- **Detection:** prefix-based (`aws_`, `azurerm_`, `google_`, etc.) in `provider_detector.py`
-- **Enrichment:** provider-specific handler modules map Terraform resources to graph semantics
-- **Presentation:** `resource_classes/` packages supply icon/category metadata per cloud
-
-**Multi-cloud model:** All three providers are detected and handled; AWS handler and test depth is greatest. Do not assume equal parity.
+| Provider | Architectural support | Runtime evidence |
+|----------|------------------------|------------------|
+| AWS | Deepest handlers/fixtures | **Level 3** JSON-replay (multiple families) |
+| Azure | Handlers + fixtures | **Level 3** JSON-replay **existence** (e.g. AKS) — **not parity** |
+| GCP | Handlers + fixtures | **Level 3** JSON-replay **existence** — **not parity** |
 
 ---
 
 ## External dependencies and tooling
 
-| Dependency | Role |
-|------------|------|
-| Terraform / OpenTofu | Plan and graph generation via subprocess; `--engine` selects `terraform`, `tofu`, or `auto` (prefers `terraform` on PATH) |
-| Terragrunt | Optional multi-module orchestration |
-| Graphviz (`dot`, `gvpr`) | Diagram layout and rendering |
-| Git | Remote source clone |
-| Ollama / AWS Bedrock (optional) | AI annotations |
+| Dependency | Role | Evidence note |
+|------------|------|---------------|
+| Terraform / OpenTofu | Plan/graph via `--engine` | tofu replay/preflight **Level 2**; live plans **Level 1** |
+| Terragrunt | Optional orchestration | Level 1 |
+| Graphviz | Layout/render | Level 2 when on PATH; **CV-RT-002** if not |
+| Git | Remote clone | Level 1 runtime |
 
 ---
 
 ## Local execution model
 
-**REPOSITORY-EVIDENCED:** Client-side processing; README states code does not leave the machine for core diagram generation. Terraform runs locally with forced local backend override. Temporary directories used for module cache and TF data dir.
+Client-side CLI. Docker configuration present; CloudVision publish execution not verified.
 
-Docker image provides containerized equivalent (`Dockerfile` + entrypoint) — configuration present; CloudVision-specific publish execution not verified.
+Architectural reliability caveats:
+
+- **CV-RT-001:** dependency preflight may exit 0 on fatal Graphviz miss  
+- **CV-RT-003/004:** planfile vs source pairing / enrichment quality can degrade trust in labeled outputs  
 
 ---
 
 ## Architecture boundaries
 
-| In scope (baseline) | Out of scope (baseline) |
-|--------------------|-------------------------|
-| IaC parsing and graph enrichment | Live cloud inventory APIs |
-| Diagram/HTML/JSON emission | Infrastructure provisioning |
-| Multi-cloud icon/handler model | Unified report bundle |
-| Optional AI annotation | Operator/manager report generation |
-| Terragrunt multi-module | Production SaaS deployment |
+| In scope | Out of scope |
+|----------|--------------|
+| IaC parse/enrich/visualize | Live cloud inventory APIs |
+| Diagram/HTML/JSON | Infrastructure provisioning |
+| Multi-cloud model (uneven) | Unified report bundle |
+| Optional AI annotation | Operator/manager reports |
+| Terragrunt (coded) | Production SaaS / Level 4 ops |
 
 ---
 
 ## TerraVision-derived architecture boundary
 
-CloudVision inherits TerraVision's compile-enrich-render architecture, module layout, resource class system, and packaging. CloudVision-specific changes at `b3261a7` are primarily branding/documentation and repository bootstrap — not a architectural redesign.
-
-Upstream CI, Docker, and publish workflows remain in tree; provenance of each file as CloudVision-specific vs inherited is mixed. Where unclear, treat as inherited unless CloudVision commit evidence says otherwise.
+Compile-enrich-render architecture inherited. Bootstrap changes primarily branding/docs. Runtime identity still TerraVision (**CV-RT-006**).
 
 ---
 
-## Current vs future capability
+## Current vs deferred capability
 
-| Capability | Status @ `b3261a7` |
-|------------|-------------------|
-| IaC ingestion | **Current** |
-| Visualization (`draw`, `visualise`) | **Current** |
-| Graph JSON (`graphdata`) | **Current** |
-| Multi-cloud handlers | **Current** (uneven depth) |
-| Inventory export | **Deferred** (named target) |
-| Operator / Manager reports | **Deferred** (named target) |
+| Capability | Status |
+|------------|--------|
+| JSON-replay visualization/topology | **Current — Level 3** |
+| Multi-cloud handlers | **Current** (uneven; Azure/GCP existence Level 3) |
+| Planfile path | **Current — Level 2 with limitations** |
+| Live TF / TG / Git | **Current code — Level 1 validation** |
+| Inventory / reports | **Deferred** |
 | PE / PAPEV packaging | **Deferred** |
-
-**NOT ESTABLISHED / DEFERRED:** Future CloudVision architecture beyond foundation evolution path ("Determine enhancement path" in re-entry).
 
 ---
 
 ## Limitations
 
-- Single-process CLI; no horizontal scaling model
-- Terraform execution required for live sources (unless replay inputs used)
-- Provider detection depends on resource naming conventions
-- No authenticated multi-tenant or shared-state service
+- Single-process CLI  
+- Live sources need Terraform (or tofu) unless replay used  
+- Provider detection naming-dependent  
+- No multi-tenant shared-state service  
+- Material validated risks: CV-RT-001–004, CV-RT-006  
 
 ---
 
 ## Maturity statement
 
-Architecture at `b3261a7` is a **Foundation / Baseline** — an evidenced TerraVision-derived local analysis and visualization pipeline (locally validated per re-entry doc). Not a completed final CloudVision product, production service, or PAPEV-complete artifact.
+**Foundation / Baseline** local analysis/visualization architecture. Representative JSON-replay path is runtime-supported. Not a final product, production service, or PAPEV-complete artifact. Level 4 not established.
